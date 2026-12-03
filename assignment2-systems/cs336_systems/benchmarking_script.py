@@ -26,6 +26,7 @@ class BenchmarkConfig:
     device: torch.device = DEFAULT_DEVICE
     mixed_precision: bool = False
     memory_profiling: bool = False
+    compiled: bool = False
 
 
 def parse_args() -> BenchmarkConfig:
@@ -48,6 +49,7 @@ def parse_args() -> BenchmarkConfig:
     parser.add_argument("--device", type=torch.device, default=DEFAULT_DEVICE)
     parser.add_argument("--mixed_precision", action="store_true")
     parser.add_argument("--memory_profiling", action="store_true")
+    parser.add_argument("--compiled", action="store_true")
 
     return BenchmarkConfig(**vars(parser.parse_args()))
 
@@ -104,7 +106,10 @@ def run_benchmark(cfg: BenchmarkConfig) -> list[float]:
     """
     run the benchmark based on the dataclass cfg
     """
-    model = initialize_model(cfg)
+    if cfg.compiled:
+        model = torch.compile(initialize_model(cfg))
+    else:
+        model = initialize_model(cfg)
     print(f"Running on {next(model.parameters()).device}")
     if cfg.mode == "train":
         optimizer = AdamW(model.parameters(), lr=1e-3)

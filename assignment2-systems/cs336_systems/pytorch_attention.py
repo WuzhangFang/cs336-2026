@@ -14,6 +14,8 @@ import torch
 
 from cs336_basics.model import scaled_dot_product_attention
 
+scaled_dot_product_attention = torch.compile(scaled_dot_product_attention)
+
 batch_size = 8
 
 device = torch.device("cuda")
