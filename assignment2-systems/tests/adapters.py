@@ -14,7 +14,7 @@ def get_flashattention_autograd_function_pytorch() -> type:
         A class object (not an instance of the class)
     """
     # For example: return MyFlashAttnAutogradFunctionClass
-    from cs336_systems.flash_attention import FlashAttention
+    from cs336_systems.flash_attention import FlashAttentionPytorch
     return FlashAttention
 
 
