@@ -49,6 +49,42 @@ class FlashAttentionPytorch(torch.autograd.Function):
         raise NotImplementedError
 
 
+class FlashAttentionTriton(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, Q, K, V, is_causal=False):
+        Q_TILE_SIZE = 16
+        K_TILE_SIZE = 16
+        batch, N_q, d = Q.shape
+        O = torch.empty_like(Q)
+        L = torch.empty((batch, N_q), device=Q.device, dtype=Q.dtype)
+        # K.shape: (batch, Nk, d)
+        N_k = K.shape[-2]
+        # query, batch
+        grid = (triton.cdiv(N_q, Q_TILE_SIZE), batch)
+        flash_fwd_kernel[grid](
+            Q, K, V,
+            O, L,
+            Q.stride(0), Q.stride(1), Q.stride(2),
+            K.stride(0), K.stride(1), K.stride(2),
+            V.stride(0), V.stride(1), V.stride(2),
+            O.stride(0), O.stride(1), O.stride(2),
+            L.stride(0), L.stride(1),
+            N_q, N_k,
+            1 / d**0.5,
+            D=d,
+            Q_TILE_SIZE=Q_TILE_SIZE,
+            K_TILE_SIZE=K_TILE_SIZE,
+        )
+
+        ctx.save_for_backward(L, Q, K, V, O)
+        ctx.causal = is_causal
+        return O
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        raise NotImplementedError
+
+
 @triton.jit
 def flash_fwd_kernel(
     Q_ptr, K_ptr, V_ptr,
@@ -114,7 +150,30 @@ def flash_fwd_kernel(
         block_shape=(Q_TILE_SIZE,),
         order=(0,),
     )
+    # initialize a buffer to write to
+    O_i = tl.zeros((Q_TILE_SIZE, D), dtype=tl.float32)
+    l_i = tl.zeros((Q_TILE_SIZE,), dtype=tl.float32)
+    m_i = tl.full((Q_TILE_SIZE,), float("-inf"), dtype=tl.float32)
+    Q_block = tl.load(Q_block_ptr, boundary_check=(0,1), padding_option="zero") # (Q_TILE_SIZE, D)
     # iterate key tiles
     for j in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
-        pass
-
+        K_block = tl.load(K_block_ptr, boundary_check=(0,1), padding_option="zero") # (K_TILE_SIZE, D)
+        V_block = tl.load(V_block_ptr, boundary_check=(0,1), padding_option="zero") # (K_TILE_SIZE, D)
+        # pre-softmax attention score
+        S_i = tl.dot(Q_block, tl.trans(K_block)) * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+        # take the maximum between previous m_i and rowmax of S_i
+        m_new = tl.maximum(m_i, tl.max(S_i, axis=1)) # (Q_TILE_SIZE,)
+        alpha = tl.exp(m_i - m_new) # (Q_TILE_SIZE,)
+        P_i = tl.exp(S_i - m_new[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
+        l_i = alpha * l_i + tl.sum(P_i, axis=-1) # (Q_TILE_SIZE,)
+        O_i = alpha[:, None] * O_i + tl.dot(P_i.to(V_block.dtype), V_block) # (Q_TILE_SIZE, D)
+        m_i = m_new
+        # move the pointer to next tile
+        K_block_ptr = K_block_ptr.advance((K_TILE_SIZE, 0))
+        V_block_ptr = V_block_ptr.advance((K_TILE_SIZE, 0))
+    # normalize
+    O_i = O_i / l_i[:, None]
+    L_i = m_i + tl.log(l_i)
+    # write to output pointer
+    tl.store(O_block_ptr, O_i.to(O_block_ptr.type.element_ty), boundary_check=(0,1))
+    tl.store(L_block_ptr, L_i.to(L_block_ptr.type.element_ty), boundary_check=(0,))
