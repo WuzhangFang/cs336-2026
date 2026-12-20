@@ -74,6 +74,7 @@ class FlashAttentionTriton(torch.autograd.Function):
             D=d,
             Q_TILE_SIZE=Q_TILE_SIZE,
             K_TILE_SIZE=K_TILE_SIZE,
+            is_causal=is_causal,
         )
 
         ctx.save_for_backward(L, Q, K, V, O)
@@ -99,6 +100,7 @@ def flash_fwd_kernel(
     D: tl.constexpr,
     Q_TILE_SIZE: tl.constexpr,
     K_TILE_SIZE: tl.constexpr,
+    is_causal: tl.constexpr,
 ):
     # Program indices
     query_tile_index = tl.program_id(0)
@@ -161,6 +163,12 @@ def flash_fwd_kernel(
         V_block = tl.load(V_block_ptr, boundary_check=(0,1), padding_option="zero") # (K_TILE_SIZE, D)
         # pre-softmax attention score
         S_i = tl.dot(Q_block, tl.trans(K_block)) * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+        # causal mask
+        if is_causal:
+            q_idx = query_tile_index * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
+            k_idx = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
+            mask = q_idx[:, None] >= k_idx[None, :] # (Q_TILE_SIZE, K_TILE_SIZE) 
+            S_i = tl.where(mask, S_i, -1e6)
         # take the maximum between previous m_i and rowmax of S_i
         m_new = tl.maximum(m_i, tl.max(S_i, axis=1)) # (Q_TILE_SIZE,)
         alpha = tl.exp(m_i - m_new) # (Q_TILE_SIZE,)
