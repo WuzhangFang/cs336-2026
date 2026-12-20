@@ -18,23 +18,23 @@ class FlashAttentionPytorch(torch.autograd.Function):
         T_q = (N_q + Q_TILE_SIZE - 1) // Q_TILE_SIZE
         T_k = (N_k + K_TILE_SIZE - 1) // K_TILE_SIZE
         for i in range(T_q):
-            q_start, q_end = i * Q_TILE_SIZE, (i+1) * Q_TILE_SIZE
-            Q_i = Q[:, q_start:q_end, :] # (batch, Bq, d)
-            O_i = torch.zeros_like(Q_i) # (batch, Bq, d)
-            l_i = torch.zeros(Q_i.shape[:-1], device=Q.device, dtype=Q.dtype) # (batch, Bq)
-            m_i = torch.full(Q_i.shape[:-1], float("-inf"), device=Q.device, dtype=Q.dtype) # (batch, Bq)
+            q_start, q_end = i * Q_TILE_SIZE, (i + 1) * Q_TILE_SIZE
+            Q_i = Q[:, q_start:q_end, :]  # (batch, Bq, d)
+            O_i = torch.zeros_like(Q_i)  # (batch, Bq, d)
+            l_i = torch.zeros(Q_i.shape[:-1], device=Q.device, dtype=Q.dtype)  # (batch, Bq)
+            m_i = torch.full(Q_i.shape[:-1], float("-inf"), device=Q.device, dtype=Q.dtype)  # (batch, Bq)
             for j in range(T_k):
-                k_start, k_end = j * K_TILE_SIZE, (j+1) * K_TILE_SIZE
-                K_j = K[:, k_start:k_end, :] # (batch, Bk, d)
-                V_j = V[:, k_start:k_end, :] # (batch, Bk, d)
+                k_start, k_end = j * K_TILE_SIZE, (j + 1) * K_TILE_SIZE
+                K_j = K[:, k_start:k_end, :]  # (batch, Bk, d)
+                V_j = V[:, k_start:k_end, :]  # (batch, Bk, d)
                 # pre-softmax attention score
-                S_i = einsum(Q_i, K_j, "... Bq d, ... Bk d -> ... Bq Bk") / d**0.5 # (batch, Bq, Bk)
+                S_i = einsum(Q_i, K_j, "... Bq d, ... Bk d -> ... Bq Bk") / d**0.5  # (batch, Bq, Bk)
                 # take the maximum between previous m_i and rowmax of S_i
-                m_i_new = torch.maximum(m_i, S_i.max(dim=-1).values) # (batch, Bq)
-                alpha = torch.exp(m_i - m_i_new) # (batch, Bq)
-                P_i = torch.exp(S_i - m_i_new[..., None]) # (batch, Bq, Bk)
-                l_i = alpha * l_i + P_i.sum(dim=-1) # (batch, Bq)
-                O_i = alpha[..., None] * O_i + einsum(P_i, V_j, "... Bq Bk, ... Bk d -> ... Bq d") # (batch, Bq, d)
+                m_i_new = torch.maximum(m_i, S_i.max(dim=-1).values)  # (batch, Bq)
+                alpha = torch.exp(m_i - m_i_new)  # (batch, Bq)
+                P_i = torch.exp(S_i - m_i_new[..., None])  # (batch, Bq, Bk)
+                l_i = alpha * l_i + P_i.sum(dim=-1)  # (batch, Bq)
+                O_i = alpha[..., None] * O_i + einsum(P_i, V_j, "... Bq Bk, ... Bk d -> ... Bq d")  # (batch, Bq, d)
                 m_i = m_i_new
             O_i = O_i / l_i[..., None]
             L_i = m_i + torch.log(l_i)
@@ -45,8 +45,30 @@ class FlashAttentionPytorch(torch.autograd.Function):
         return O
 
     @staticmethod
-    def backward():
-        raise NotImplementedError
+    def backward(ctx, dO):
+        L, Q, K, V, O = ctx.saved_tensors
+        dQ, dK, dV = flash_backward(L, Q, K, V, O, dO, ctx.causal)
+        return dQ, dK, dV, None
+
+
+@torch.compile
+def flash_backward(L, Q, K, V, O, dO, is_causal):
+    batch, Nq, d = Q.shape
+    Nk = K.shape[-2]
+    D = (O * dO).sum(dim=-1)  # (batch, Nq)
+    S = einsum(Q, K, "... Nq d, ... Nk d -> ... Nq Nk") / d**0.5  # (batch, Nq, Nk)
+    if is_causal:
+        q_idx = torch.arange(Nq, device=Q.device)
+        k_idx = torch.arange(Nk, device=Q.device)
+        mask = q_idx[..., None] >= k_idx[None, ...]
+        S = torch.where(mask, S, -1e6)
+    P = torch.exp(S - L[..., None])  # (batch, Nq, Nk)
+    dV = einsum(P, dO, "... Nq Nk, ... Nq d -> ... Nk d")  # (batch, Nk, d)
+    dP = einsum(dO, V, "... Nq d, ... Nk d -> ... Nq Nk")  # (batch, Nq, Nk)
+    dS = P * (dP - D[..., None])  # (batch, Nq, Nk)
+    dQ = einsum(dS, K, "... Nq Nk, ... Nk d -> ... Nq d") / d**0.5  # (batch, Nq, d)
+    dK = einsum(dS, Q, "... Nq Nk, ... Nq d -> ... Nk d") / d**0.5  # (batch, Nk, d)
+    return dQ, dK, dV
 
 
 class FlashAttentionTriton(torch.autograd.Function):
@@ -62,14 +84,27 @@ class FlashAttentionTriton(torch.autograd.Function):
         # query, batch
         grid = (triton.cdiv(N_q, Q_TILE_SIZE), batch)
         flash_fwd_kernel[grid](
-            Q, K, V,
-            O, L,
-            Q.stride(0), Q.stride(1), Q.stride(2),
-            K.stride(0), K.stride(1), K.stride(2),
-            V.stride(0), V.stride(1), V.stride(2),
-            O.stride(0), O.stride(1), O.stride(2),
-            L.stride(0), L.stride(1),
-            N_q, N_k,
+            Q,
+            K,
+            V,
+            O,
+            L,
+            Q.stride(0),
+            Q.stride(1),
+            Q.stride(2),
+            K.stride(0),
+            K.stride(1),
+            K.stride(2),
+            V.stride(0),
+            V.stride(1),
+            V.stride(2),
+            O.stride(0),
+            O.stride(1),
+            O.stride(2),
+            L.stride(0),
+            L.stride(1),
+            N_q,
+            N_k,
             1 / d**0.5,
             D=d,
             Q_TILE_SIZE=Q_TILE_SIZE,
@@ -82,20 +117,35 @@ class FlashAttentionTriton(torch.autograd.Function):
         return O
 
     @staticmethod
-    def backward(ctx, grad_out):
-        raise NotImplementedError
+    def backward(ctx, dO):
+        L, Q, K, V, O = ctx.saved_tensors
+        dQ, dK, dV = flash_backward(L, Q, K, V, O, dO, ctx.causal)
+        return dQ, dK, dV, None
 
 
 @triton.jit
 def flash_fwd_kernel(
-    Q_ptr, K_ptr, V_ptr,
-    O_ptr, L_ptr,
-    stride_qb, stride_qq, stride_qd,
-    stride_kb, stride_kk, stride_kd,
-    stride_vb, stride_vk, stride_vd,
-    stride_ob, stride_oq, stride_od,
-    stride_lb, stride_lq,
-    N_QUERIES, N_KEYS,
+    Q_ptr,
+    K_ptr,
+    V_ptr,
+    O_ptr,
+    L_ptr,
+    stride_qb,
+    stride_qq,
+    stride_qd,
+    stride_kb,
+    stride_kk,
+    stride_kd,
+    stride_vb,
+    stride_vk,
+    stride_vd,
+    stride_ob,
+    stride_oq,
+    stride_od,
+    stride_lb,
+    stride_lq,
+    N_QUERIES,
+    N_KEYS,
     scale,
     D: tl.constexpr,
     Q_TILE_SIZE: tl.constexpr,
@@ -156,25 +206,25 @@ def flash_fwd_kernel(
     O_i = tl.zeros((Q_TILE_SIZE, D), dtype=tl.float32)
     l_i = tl.zeros((Q_TILE_SIZE,), dtype=tl.float32)
     m_i = tl.full((Q_TILE_SIZE,), float("-inf"), dtype=tl.float32)
-    Q_block = tl.load(Q_block_ptr, boundary_check=(0,1), padding_option="zero") # (Q_TILE_SIZE, D)
+    Q_block = tl.load(Q_block_ptr, boundary_check=(0, 1), padding_option="zero")  # (Q_TILE_SIZE, D)
     # iterate key tiles
     for j in range(tl.cdiv(N_KEYS, K_TILE_SIZE)):
-        K_block = tl.load(K_block_ptr, boundary_check=(0,1), padding_option="zero") # (K_TILE_SIZE, D)
-        V_block = tl.load(V_block_ptr, boundary_check=(0,1), padding_option="zero") # (K_TILE_SIZE, D)
+        K_block = tl.load(K_block_ptr, boundary_check=(0, 1), padding_option="zero")  # (K_TILE_SIZE, D)
+        V_block = tl.load(V_block_ptr, boundary_check=(0, 1), padding_option="zero")  # (K_TILE_SIZE, D)
         # pre-softmax attention score
-        S_i = tl.dot(Q_block, tl.trans(K_block)) * scale # (Q_TILE_SIZE, K_TILE_SIZE)
+        S_i = tl.dot(Q_block, tl.trans(K_block)) * scale  # (Q_TILE_SIZE, K_TILE_SIZE)
         # causal mask
         if is_causal:
             q_idx = query_tile_index * Q_TILE_SIZE + tl.arange(0, Q_TILE_SIZE)
             k_idx = j * K_TILE_SIZE + tl.arange(0, K_TILE_SIZE)
-            mask = q_idx[:, None] >= k_idx[None, :] # (Q_TILE_SIZE, K_TILE_SIZE) 
+            mask = q_idx[:, None] >= k_idx[None, :]  # (Q_TILE_SIZE, K_TILE_SIZE)
             S_i = tl.where(mask, S_i, -1e6)
         # take the maximum between previous m_i and rowmax of S_i
-        m_new = tl.maximum(m_i, tl.max(S_i, axis=1)) # (Q_TILE_SIZE,)
-        alpha = tl.exp(m_i - m_new) # (Q_TILE_SIZE,)
-        P_i = tl.exp(S_i - m_new[:, None]) # (Q_TILE_SIZE, K_TILE_SIZE)
-        l_i = alpha * l_i + tl.sum(P_i, axis=-1) # (Q_TILE_SIZE,)
-        O_i = alpha[:, None] * O_i + tl.dot(P_i.to(V_block.dtype), V_block) # (Q_TILE_SIZE, D)
+        m_new = tl.maximum(m_i, tl.max(S_i, axis=1))  # (Q_TILE_SIZE,)
+        alpha = tl.exp(m_i - m_new)  # (Q_TILE_SIZE,)
+        P_i = tl.exp(S_i - m_new[:, None])  # (Q_TILE_SIZE, K_TILE_SIZE)
+        l_i = alpha * l_i + tl.sum(P_i, axis=-1)  # (Q_TILE_SIZE,)
+        O_i = alpha[:, None] * O_i + tl.dot(P_i.to(V_block.dtype), V_block)  # (Q_TILE_SIZE, D)
         m_i = m_new
         # move the pointer to next tile
         K_block_ptr = K_block_ptr.advance((K_TILE_SIZE, 0))
@@ -183,5 +233,5 @@ def flash_fwd_kernel(
     O_i = O_i / l_i[:, None]
     L_i = m_i + tl.log(l_i)
     # write to output pointer
-    tl.store(O_block_ptr, O_i.to(O_block_ptr.type.element_ty), boundary_check=(0,1))
+    tl.store(O_block_ptr, O_i.to(O_block_ptr.type.element_ty), boundary_check=(0, 1))
     tl.store(L_block_ptr, L_i.to(L_block_ptr.type.element_ty), boundary_check=(0,))

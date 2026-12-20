@@ -68,12 +68,7 @@ for d_model in [16, 32, 64, 128]:
                 # Drop grads so they don't accumulate across steps.
                 Q.grad = K.grad = V.grad = None
 
-            print(
-                f"d_model={d_model:4d} seq_len={seq_len:6d} | "
-                f"fwd={t_forward / n_step * 1e3:9.3f} ms | "
-                f"bwd={t_backward / n_step * 1e3:9.3f} ms | "
-                f"mem_before_bwd={mem:10.1f} MiB"
-            )
+            print(f"d_model={d_model:4d} seq_len={seq_len:6d} | fwd={t_forward / n_step * 1e3:9.3f} ms | bwd={t_backward / n_step * 1e3:9.3f} ms | mem_before_bwd={mem:10.1f} MiB")
         except torch.cuda.OutOfMemoryError:
             print(f"d_model={d_model:4d} seq_len={seq_len:6d} | OOM")
         finally:

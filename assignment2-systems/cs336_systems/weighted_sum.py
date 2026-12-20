@@ -197,7 +197,7 @@ class WeightedSumFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, weight = ctx.saved_tensors
-        ROWS_TILE_SIZE, D_TILE_SIZE = ctx.ROWS_TILE_SIZE, ctx.D_TILE_SIZE 
+        ROWS_TILE_SIZE, D_TILE_SIZE = ctx.ROWS_TILE_SIZE, ctx.D_TILE_SIZE
         n_rows, D = x.shape
         partial_grad_weight = torch.empty((triton.cdiv(n_rows, ROWS_TILE_SIZE), D), device=x.device, dtype=x.dtype)
         grad_x = torch.empty_like(x)
@@ -225,8 +225,6 @@ class WeightedSumFunc(torch.autograd.Function):
         return grad_x, grad_weight
 
 
-
-
 if __name__ == "__main__":
     print(f"device: {torch.cuda.get_device_name()}")
 
@@ -236,7 +234,7 @@ if __name__ == "__main__":
     y_demo = f_weightedsum(x_demo, w_demo)
     print(y_demo)
 
-    # benchmark 
+    # benchmark
     x = torch.randn(8192, 4096, device="cuda")
     weight = torch.randn(4096, device="cuda")
 

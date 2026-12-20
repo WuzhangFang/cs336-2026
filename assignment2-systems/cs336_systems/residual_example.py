@@ -20,10 +20,12 @@ class RMSNorm(nn.Module):
         x = x * rms
         return self.weight * x
 
+
 def pack_hook(t):
     shape, dtype, grad_fn = t.shape, t.dtype, t.grad_fn
     print(f"Saving residual: {shape=}, {dtype=}, {grad_fn=}")
     return t
+
 
 def unpack_hook(t):
     shape, dtype, grad_fn = t.shape, t.dtype, t.grad_fn
@@ -31,7 +33,7 @@ def unpack_hook(t):
     return t
 
 
-#ln = RMSNorm(x.shape[-1])
+# ln = RMSNorm(x.shape[-1])
 ln = torch.compile(RMSNorm(x.shape[-1]))
 
 with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
