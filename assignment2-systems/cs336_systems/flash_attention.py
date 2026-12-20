@@ -74,8 +74,8 @@ def flash_backward(L, Q, K, V, O, dO, is_causal):
 class FlashAttentionTriton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, Q, K, V, is_causal=False):
-        Q_TILE_SIZE = 16
-        K_TILE_SIZE = 16
+        Q_TILE_SIZE = 32
+        K_TILE_SIZE = 32
         batch, N_q, d = Q.shape
         O = torch.empty_like(Q)
         L = torch.empty((batch, N_q), device=Q.device, dtype=Q.dtype)
