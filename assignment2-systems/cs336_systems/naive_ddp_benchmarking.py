@@ -74,6 +74,17 @@ def sync(cfg: BenchmarkConfig):
         torch.cuda.synchronize(cfg.device)
 
 
+def check_gpus(cfg: BenchmarkConfig, world_size):
+    """
+    exit early if there are fewer GPUs than ranks (nccl needs one GPU per rank)
+    """
+    if cfg.device.type == "cuda" and torch.cuda.device_count() < world_size:
+        raise SystemExit(
+            f"Need {world_size} GPUs (one per rank) but found {torch.cuda.device_count()}. "
+            "Use --device cpu to run with gloo instead."
+        )
+
+
 def setup(rank, world_size, backend):
     os.environ["MASTER_ADDR"] = "localhost"
     os.environ["MASTER_PORT"] = "29500"
@@ -146,4 +157,5 @@ def run_benchmark(cfg, model, world_size):
 if __name__ == "__main__":
     cfg = parse_args()
     world_size = 2
+    check_gpus(cfg, world_size)
     mp.spawn(worker, args=(world_size, cfg), nprocs=world_size, join=True)
